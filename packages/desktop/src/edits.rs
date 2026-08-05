@@ -315,17 +315,27 @@ impl EditWebsocket {
                 }
 
                 // Wait for the webview to apply the edits
-                while let Ok(ws_msg) = websocket.read() {
-                    match ws_msg {
+                loop {
+                    match websocket.read() {
                         // We expect the webview to send a binary message when it has applied the edits
                         // This is a signal that we can continue processing
-                        tungstenite::Message::Binary(_) => break,
+                        Ok(tungstenite::Message::Binary(_)) => break,
                         // If the websocket closes, switch back to the pending state and
                         // re-queue the edits that haven't been acknowledged yet
-                        tungstenite::Message::Close(_) => {
+                        Ok(tungstenite::Message::Close(_)) => {
                             break 'connection;
                         }
-                        _ => {}
+                        Ok(_) => {}
+                        // A failed read is this connection ending too, so it has to take the
+                        // same way out. Falling through to the acknowledgement below tells the
+                        // virtual dom that a webview which never received these edits is up to
+                        // date, and every later batch is then diffed against a dom that does
+                        // not exist. Leaving the batch unacknowledged re-queues it for the next
+                        // connection instead.
+                        Err(e) => {
+                            tracing::error!("Error reading from the webview edit socket: {}", e);
+                            break 'connection;
+                        }
                     }
                 }
 
