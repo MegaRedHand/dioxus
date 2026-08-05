@@ -300,6 +300,43 @@ impl EditWebsocket {
         // Handle the websocket connection in a separate thread
         let (edits_outgoing, edits_incoming_rx) = std::sync::mpsc::channel::<MsgPair>();
 
+        // Claim the webview before the thread below exists. A connection that is turned away
+        // must not have started one: a thread ends by standing the webview back down to
+        // pending, and doing that on behalf of a connection that never owned the webview
+        // leaves the live connection's edits queued where nothing is reading them.
+        let mut claim = connections.write().unwrap();
+        match claim.remove(&location.webview_id) {
+            // If there are pending edits, send them to the new connection
+            Some(WebviewConnectionState::Pending { mut pending }) => {
+                while let Some(pair) = pending.pop_front() {
+                    _ = edits_outgoing.send(pair);
+                }
+            }
+
+            // If the webview was already connected, never send edits from the old connection to
+            // the new connection. This should never happen
+            Some(state @ WebviewConnectionState::Connected { .. }) => {
+                tracing::error!(
+                    "Webview {} was already connected. Rejecting new connection.",
+                    location.webview_id
+                );
+                // The old connection is put back, because it is still the one the webview is
+                // using: dropping it here would leave every later batch queued against a
+                // socket no thread owns. This one is closed instead, and the webview's own
+                // `onclose` handler tries again.
+                claim.insert(location.webview_id, state);
+                return;
+            }
+
+            None => {}
+        }
+
+        claim.insert(
+            location.webview_id,
+            WebviewConnectionState::Connected { edits_outgoing },
+        );
+        drop(claim);
+
         let connections_ = connections.clone();
         // Spawn a task to handle the websocket connection
         std::thread::spawn(move || {
@@ -356,33 +393,6 @@ impl EditWebsocket {
                 .unwrap()
                 .insert(location.webview_id, connection);
         });
-
-        let mut connections = connections.write().unwrap();
-        match connections.remove(&location.webview_id) {
-            // If there are pending edits, send them to the new connection
-            Some(WebviewConnectionState::Pending { mut pending }) => {
-                while let Some(pair) = pending.pop_front() {
-                    _ = edits_outgoing.send(pair);
-                }
-            }
-
-            // If the webview was already connected, never send edits from the old connection to
-            // the new connection. This should never happen
-            Some(WebviewConnectionState::Connected { .. }) => {
-                tracing::error!(
-                    "Webview {} was already connected. Rejecting new connection.",
-                    location.webview_id
-                );
-                return;
-            }
-
-            None => {}
-        }
-
-        connections.insert(
-            location.webview_id,
-            WebviewConnectionState::Connected { edits_outgoing },
-        );
     }
 
     pub(crate) fn create_queue(&self) -> WryQueue {
