@@ -58,6 +58,37 @@ impl WryQueue {
         let serialized_edits = myself.mutation_state.export_memory();
         let receiver = myself.websocket.send_edits(webview_id, serialized_edits);
         myself.edits_in_progress = Some(receiver);
+        myself.edits_sent_at = Some(std::time::Instant::now());
+    }
+
+    /// Rebuild the edit connection if the batch outstanding on it is plainly never going to be
+    /// acknowledged.
+    ///
+    /// Call this from anywhere that proves the webview is running and can reach this side,
+    /// which is the only moment the difference is knowable: a batch outstanding because the
+    /// webview is busy looks exactly like one outstanding because the socket under it stopped
+    /// delivering. Android stops carrying a backgrounded app's traffic while the device is in
+    /// Doze, and that includes the app's own loopback, which is what this socket is. A batch
+    /// sent as the screen goes off is left in the send queue and retransmitted on a timer that
+    /// keeps doubling, so by the time the phone is picked up the next attempt can be most of a
+    /// minute away. `edits_in_progress` holds the virtual dom until the batch is acknowledged,
+    /// so the whole interface is frozen for that long: the last frame stays painted, taps do
+    /// nothing, and nothing anywhere reports a problem.
+    pub(crate) fn repair_if_stalled(&self) {
+        /// Longer than any legitimate round trip to the webview, which is one animation frame.
+        /// Nothing is gained by cutting it finer: in the case this exists for, the batch has
+        /// been outstanding for minutes.
+        const STALLED_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+        let inner = self.inner.borrow();
+        let stalled = inner
+            .edits_sent_at
+            .is_some_and(|sent| sent.elapsed() > STALLED_AFTER);
+        if stalled {
+            inner
+                .websocket
+                .abandon_connection(inner.location.webview_id);
+        }
     }
 
     /// Wait until all pending edits have been rendered in the webview
@@ -66,11 +97,15 @@ impl WryQueue {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<()> {
         let mut self_mut = self.inner.borrow_mut();
-        if let Some(receiver) = self_mut.edits_in_progress.as_mut() {
+        let poll = if let Some(receiver) = self_mut.edits_in_progress.as_mut() {
             receiver.poll_unpin(cx).map(|_| ())
         } else {
             std::task::Poll::Ready(())
+        };
+        if poll.is_ready() {
+            self_mut.edits_sent_at = None;
         }
+        poll
     }
 
     /// Check if there is a new location for the websocket edits server.
@@ -116,6 +151,10 @@ pub(crate) struct WryQueueInner {
     websocket: EditWebsocket,
     // If this webview is currently waiting for an edit to be flushed. We don't run the virtual dom while this is true to avoid running effects before the dom has been updated
     edits_in_progress: Option<oneshot::Receiver<()>>,
+    /// When the outstanding batch was handed to the webview, or `None` if none is outstanding.
+    /// Only used to tell a batch that is merely in flight from one that is never arriving; see
+    /// `WryQueue::repair_if_stalled`.
+    edits_sent_at: Option<std::time::Instant>,
     // The socket may be killed by the OS while running. If it does, this channel will receive the new server location
     server_location_changed: Arc<Notify>,
     server_location_changed_future: Pin<Box<dyn Future<Output = ()>>>,
@@ -275,6 +314,17 @@ impl EditWebsocket {
             Ok(res)
         };
 
+        // A second descriptor for the same socket, kept so the connection can be closed from
+        // outside the thread that owns it. That thread spends its life in a blocking read and
+        // there is nothing else that can wake it. See `EditWebsocket::abandon_connection`.
+        let shutdown_handle = match stream.try_clone() {
+            Ok(handle) => handle,
+            Err(e) => {
+                tracing::error!("Error duplicating the webview edit socket: {}", e);
+                return;
+            }
+        };
+
         // Accept the websocket connection while reading the path and setting the location
         let mut websocket = match tungstenite::accept_hdr(stream, on_request) {
             Ok(ws) => ws,
@@ -333,7 +383,10 @@ impl EditWebsocket {
 
         claim.insert(
             location.webview_id,
-            WebviewConnectionState::Connected { edits_outgoing },
+            WebviewConnectionState::Connected {
+                socket: shutdown_handle,
+                edits_outgoing,
+            },
         );
         drop(claim);
 
@@ -408,8 +461,24 @@ impl EditWebsocket {
                 location: WebviewWebsocketLocation { webview_id, server },
                 websocket: self.clone(),
                 edits_in_progress: None,
+                edits_sent_at: None,
                 mutation_state: MutationState::default(),
             })),
+        }
+    }
+
+    /// Close a webview's current connection, so that the batch it never acknowledged is put
+    /// back in the queue and sent again over the next one.
+    ///
+    /// Closing the socket is what unblocks the thread that owns the connection: it is parked
+    /// in a read waiting for an acknowledgement that is not coming, and nothing else will wake
+    /// it. It then takes its ordinary way out, which re-queues the batch, and the webview sees
+    /// the close and opens a new connection to receive it.
+    fn abandon_connection(&self, webview: u32) {
+        let connections = self.connections.read().unwrap();
+        if let Some(WebviewConnectionState::Connected { socket, .. }) = connections.get(&webview) {
+            // An error here means it is already gone, which is the outcome being asked for.
+            _ = socket.shutdown(std::net::Shutdown::Both);
         }
     }
 
@@ -427,6 +496,8 @@ enum WebviewConnectionState {
         pending: VecDeque<MsgPair>,
     },
     Connected {
+        /// Held only to be able to close it: see `EditWebsocket::abandon_connection`.
+        socket: TcpStream,
         edits_outgoing: std::sync::mpsc::Sender<MsgPair>,
     },
 }
@@ -459,7 +530,7 @@ impl WebviewConnectionState {
             WebviewConnectionState::Pending { pending: queue } => {
                 queue.push_back(pair);
             }
-            WebviewConnectionState::Connected { edits_outgoing } => {
+            WebviewConnectionState::Connected { edits_outgoing, .. } => {
                 _ = edits_outgoing.send(pair);
             }
         }
