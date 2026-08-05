@@ -57,6 +57,13 @@ impl WebviewEdits {
     ) -> Result<Vec<u8>, serde_json::Error> {
         use serde::de::Error;
 
+        // The webview reached this side, so it is running and its channel to us works. That
+        // makes this the moment to notice an edit socket that stopped delivering while the
+        // device was idle, because nothing else can tell that apart from a webview that is
+        // merely busy, and whatever the user just did is otherwise about to appear to do
+        // nothing. A no-op unless a batch has been outstanding for seconds.
+        self.wry_queue.repair_if_stalled();
+
         // todo(jon):
         //
         // I'm a small bit worried about the size of the header being too big on some platforms.
